@@ -17,6 +17,7 @@ Cloudflare offers the following MCP servers. The domain-specific servers are inc
 | [**Digital Experience Monitoring server**](/apps/dex-analysis)                   | Get quick insight on critical applications for your organization                                | `https://dex.mcp.cloudflare.com/mcp`        |
 | [**Cloudflare One CASB server**](/apps/cloudflare-one-casb)                      | Quickly identify any security misconfigurations for SaaS applications to safeguard users & data | `https://casb.mcp.cloudflare.com/mcp`       |
 | [**Cloudflare Blog server**](/apps/cloudflare-blog)                              | Search and read posts from the Cloudflare Blog                                                  | `https://blog.mcp.cloudflare.com/mcp`       |
+| [**Agent Notes server**](/apps/agent-notes)                                      | Persistent, searchable notes stored in the selected account's R2                                | `https://notes.mcp.cloudflare.com/mcp`      |
 | [**Demo Day server**](/apps/demo-day)                                            | Demonstrate a minimal Cloudflare MCP server                                                     | `https://demo-day.mcp.cloudflare.com/mcp`   |
 
 <details>
