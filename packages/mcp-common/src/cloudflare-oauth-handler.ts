@@ -18,6 +18,7 @@ import {
 	refreshAuthToken,
 } from './cloudflare-auth'
 import { McpError, safeStatusCode } from './mcp-error'
+import { withRefreshAdmission } from './refresh-admission-gate'
 import { useSentry } from './sentry'
 import { cloudflareFetch } from './user-agent'
 import { V4Schema } from './v4-api'
@@ -374,29 +375,59 @@ async function getTokenAndUserDetails(
 	return { accessToken, refreshToken, user, accounts }
 }
 
+function mapRefreshMcpErrorToProviderError(e: McpError): ProviderOAuthError {
+	if (e.oauthErrorCode === 'temporarily_unavailable' || e.code >= 500) {
+		return new ProviderOAuthError('temporarily_unavailable', {
+			description: e.message,
+			statusCode: 503,
+			headers: { 'Retry-After': e.headers['Retry-After'] ?? '30' },
+		})
+	}
+	if (e.code === 429) {
+		return new ProviderOAuthError('temporarily_unavailable', {
+			description: e.message,
+			statusCode: 429,
+			headers: { 'Retry-After': e.headers['Retry-After'] ?? '30' },
+		})
+	}
+	if (e.oauthErrorCode === 'invalid_grant' || (e.oauthErrorCode === undefined && e.code === 400)) {
+		return new ProviderOAuthError('invalid_grant', {
+			description: e.message,
+			statusCode: 400,
+		})
+	}
+	return new ProviderOAuthError('server_error', {
+		description: e.message,
+		statusCode: 502,
+	})
+}
+
 export async function handleTokenExchangeCallback(
 	options: TokenExchangeCallbackOptions,
 	clientId: string,
-	clientSecret: string
+	clientSecret: string,
+	oauthKv?: KVNamespace
 ): Promise<TokenExchangeCallbackResult | undefined> {
-	// options.props contains the current props
-	if (options.grantType === GrantType.REFRESH_TOKEN) {
-		const props = AuthPropsSchema.parse(options.props)
-		if (props.type === 'account_token') {
-			// Account tokens cannot be refreshed — this is a client error, not a server error
-			throw new ProviderOAuthError('invalid_grant', {
-				description: 'Account tokens cannot be refreshed',
-				statusCode: 400,
-			})
-		}
-		if (!props.refreshToken) {
-			throw new ProviderOAuthError('invalid_grant', {
-				description: 'No refresh token available for this grant',
-				statusCode: 400,
-			})
-		}
+	if (options.grantType !== GrantType.REFRESH_TOKEN) {
+		return undefined
+	}
 
-		// handle token refreshes — convert upstream McpErrors to OAuth-compliant errors
+	const props = AuthPropsSchema.parse(options.props)
+	if (props.type === 'account_token') {
+		throw new ProviderOAuthError('invalid_grant', {
+			description: 'Account tokens cannot be refreshed',
+			statusCode: 400,
+		})
+	}
+	if (!props.refreshToken) {
+		throw new ProviderOAuthError('invalid_grant', {
+			description: 'No refresh token available for this grant',
+			statusCode: 400,
+		})
+	}
+
+	const upstreamRefreshToken = props.refreshToken
+	const runRefresh = async (): Promise<TokenExchangeCallbackResult> => {
 		let accessToken: string
 		let refreshToken: string
 		let expires_in: number
@@ -404,46 +435,40 @@ export async function handleTokenExchangeCallback(
 			const result = await refreshAuthToken({
 				client_id: clientId,
 				client_secret: clientSecret,
-				refresh_token: props.refreshToken,
+				refresh_token: upstreamRefreshToken,
 			})
 			accessToken = result.access_token
 			refreshToken = result.refresh_token
 			expires_in = result.expires_in
 		} catch (e) {
 			if (e instanceof McpError) {
-				// Map upstream failures to OAuth error codes per RFC 6749
-				let oauthCode: string
-				let httpStatus: number
-				if (e.code >= 500) {
-					oauthCode = 'server_error'
-					httpStatus = 500
-				} else if (e.code === 429) {
-					oauthCode = 'temporarily_unavailable'
-					httpStatus = 503
-				} else if (e.code === 401) {
-					oauthCode = 'invalid_client'
-					httpStatus = 401
-				} else {
-					oauthCode = 'invalid_grant'
-					httpStatus = 400
-				}
-				throw new ProviderOAuthError(oauthCode, {
-					description: e.message,
-					statusCode: httpStatus,
-				})
+				throw mapRefreshMcpErrorToProviderError(e)
 			}
 			throw e
 		}
 
 		return {
 			newProps: {
-				...options.props,
+				...props,
 				accessToken,
 				refreshToken,
 			} satisfies AuthProps,
 			accessTokenTTL: expires_in,
 		}
 	}
+
+	const kv = oauthKv ?? (options.env as { OAUTH_KV?: KVNamespace } | undefined)?.OAUTH_KV
+	if (!kv) {
+		return await runRefresh()
+	}
+	if (!options.userId || !options.grantId) {
+		throw new Error('Refresh token exchange is missing its grant identity')
+	}
+	return await withRefreshAdmission(
+		kv,
+		{ userId: options.userId, grantId: options.grantId },
+		runRefresh
+	)
 }
 
 /**

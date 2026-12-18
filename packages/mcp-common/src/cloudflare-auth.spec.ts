@@ -333,8 +333,46 @@ describe('refreshAuthToken', () => {
 			expect(e).toBeInstanceOf(McpError)
 			const err = e as McpError
 			expect(err.message).toBe('Authorization grant is invalid, expired, or revoked')
-			// Raw upstream detail preserved in internalMessage only
+			expect(err.oauthErrorCode).toBe('invalid_grant')
 			expect(err.internalMessage).toContain('Internal: token xyz expired')
+		}
+	})
+
+	it('preserves Retry-After header and oauthErrorCode on 429 and 5xx', async () => {
+		server.use(
+			http.post(TOKEN_ENDPOINT, () =>
+				HttpResponse.text(JSON.stringify({ error: 'temporarily_unavailable' }), {
+					status: 503,
+					headers: { 'Retry-After': '45' },
+				})
+			)
+		)
+
+		try {
+			await refreshAuthToken(baseParams)
+			expect.unreachable()
+		} catch (e) {
+			expect(e).toBeInstanceOf(McpError)
+			const err = e as McpError
+			expect(err.code).toBe(502)
+			expect(err.oauthErrorCode).toBe('temporarily_unavailable')
+			expect(err.headers['Retry-After']).toBe('45')
+		}
+	})
+
+	it('wraps network failures as retryable McpError 502', async () => {
+		server.use(http.post(TOKEN_ENDPOINT, () => HttpResponse.error()))
+
+		try {
+			await refreshAuthToken(baseParams)
+			expect.unreachable()
+		} catch (e) {
+			expect(e).toBeInstanceOf(McpError)
+			const err = e as McpError
+			expect(err.code).toBe(502)
+			expect(err.message).toBe('Upstream token service unavailable')
+			expect(err.reportToSentry).toBe(true)
+			expect(err.internalMessage).toContain('Upstream network error')
 		}
 	})
 })

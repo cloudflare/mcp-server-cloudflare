@@ -157,7 +157,7 @@ describe('handleTokenExchangeCallback', () => {
 			}
 		})
 
-		it('converts McpError 502 from upstream server error to OAuthError server_error', async () => {
+		it('converts McpError 502 from upstream server error to 503 temporarily_unavailable with Retry-After', async () => {
 			mockRefreshAuthToken.mockRejectedValueOnce(
 				new McpError('Upstream token service unavailable', 502, {
 					reportToSentry: true,
@@ -179,17 +179,76 @@ describe('handleTokenExchangeCallback', () => {
 			} catch (e) {
 				expect(e).toBeInstanceOf(ProviderOAuthError)
 				const err = e as ProviderOAuthError
-				expect(err.code).toBe('server_error')
-				expect(err.statusCode).toBe(500)
+				expect(err.code).toBe('temporarily_unavailable')
+				expect(err.statusCode).toBe(503)
 				expect(err.description).toBe('Upstream token service unavailable')
+				expect(err.headers).toEqual({ 'Retry-After': '30' })
 			}
 		})
 
-		it('converts McpError 429 to OAuthError temporarily_unavailable', async () => {
+		it('converts McpError 429 to 429 temporarily_unavailable preserving Retry-After', async () => {
 			mockRefreshAuthToken.mockRejectedValueOnce(
 				new McpError('Rate limited, try again later', 429, {
 					reportToSentry: false,
 					internalMessage: 'Upstream 429',
+					headers: { 'Retry-After': '42' },
+				})
+			)
+
+			const options = makeRefreshOptions({
+				type: 'user_token',
+				accessToken: 'test-token',
+				refreshToken: 'valid-refresh-token',
+				user: { id: 'user-1', email: 'user@example.com' },
+				accounts: [{ name: 'test', id: 'test-id' }],
+			})
+
+			try {
+				await handleTokenExchangeCallback(options, clientId, clientSecret)
+				expect.unreachable()
+			} catch (e) {
+				expect(e).toBeInstanceOf(ProviderOAuthError)
+				const err = e as ProviderOAuthError
+				expect(err.code).toBe('temporarily_unavailable')
+				expect(err.statusCode).toBe(429)
+				expect(err.headers).toEqual({ 'Retry-After': '42' })
+			}
+		})
+
+		it('converts McpError 401 to 502 server_error instead of invalid_client', async () => {
+			mockRefreshAuthToken.mockRejectedValueOnce(
+				new McpError('Client authentication failed', 401, {
+					reportToSentry: false,
+					internalMessage: 'Upstream 401',
+					oauthErrorCode: 'invalid_client',
+				})
+			)
+
+			const options = makeRefreshOptions({
+				type: 'user_token',
+				accessToken: 'test-token',
+				refreshToken: 'valid-refresh-token',
+				user: { id: 'user-1', email: 'user@example.com' },
+				accounts: [{ name: 'test', id: 'test-id' }],
+			})
+
+			try {
+				await handleTokenExchangeCallback(options, clientId, clientSecret)
+				expect.unreachable()
+			} catch (e) {
+				expect(e).toBeInstanceOf(ProviderOAuthError)
+				const err = e as ProviderOAuthError
+				expect(err.code).toBe('server_error')
+				expect(err.statusCode).toBe(502)
+			}
+		})
+
+		it('converts McpError 400 with temporarily_unavailable to 503 instead of revoking via invalid_grant', async () => {
+			mockRefreshAuthToken.mockRejectedValueOnce(
+				new McpError('Upstream token service unavailable', 400, {
+					reportToSentry: false,
+					internalMessage: 'Upstream 400: {"error":"temporarily_unavailable"}',
+					oauthErrorCode: 'temporarily_unavailable',
 				})
 			)
 
@@ -209,14 +268,16 @@ describe('handleTokenExchangeCallback', () => {
 				const err = e as ProviderOAuthError
 				expect(err.code).toBe('temporarily_unavailable')
 				expect(err.statusCode).toBe(503)
+				expect(err.headers).toEqual({ 'Retry-After': '30' })
 			}
 		})
 
-		it('converts McpError 401 to OAuthError invalid_client', async () => {
+		it('converts non-invalid_grant 4xx errors to 502 server_error instead of invalid_grant', async () => {
 			mockRefreshAuthToken.mockRejectedValueOnce(
-				new McpError('Access token is invalid or expired', 401, {
+				new McpError('Invalid token request', 400, {
 					reportToSentry: false,
-					internalMessage: 'Upstream 401',
+					internalMessage: 'Upstream 400: {"error":"invalid_request"}',
+					oauthErrorCode: 'invalid_request',
 				})
 			)
 
@@ -234,8 +295,8 @@ describe('handleTokenExchangeCallback', () => {
 			} catch (e) {
 				expect(e).toBeInstanceOf(ProviderOAuthError)
 				const err = e as ProviderOAuthError
-				expect(err.code).toBe('invalid_client')
-				expect(err.statusCode).toBe(401)
+				expect(err.code).toBe('server_error')
+				expect(err.statusCode).toBe(502)
 			}
 		})
 

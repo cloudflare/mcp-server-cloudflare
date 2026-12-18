@@ -320,3 +320,234 @@ describe('grants made before the move to /mcp', () => {
 		}
 	)
 })
+
+describe('refresh token resilience', () => {
+	const router = createCloudflareOAuthRouter<CloudflareOAuthEnv>({
+		apiHandler: { fetch: () => new Response('ok') },
+		scopes: SCOPES,
+		metrics,
+		mcpRequestPolicy: {
+			allowedHostnames: ['mcp.example.com'],
+			allowedOriginHostnames: ['mcp.example.com'],
+		},
+	})
+	const routerEnv = {
+		...authEnv,
+		DEV_CLOUDFLARE_API_TOKEN: '',
+		DEV_CLOUDFLARE_EMAIL: '',
+		DEV_DISABLE_OAUTH: 'false',
+	} as unknown as CloudflareOAuthEnv
+	const token = (body: Record<string, string>) =>
+		router.fetch(
+			new Request(`${ORIGIN}/token`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams(body),
+			}),
+			routerEnv,
+			executionCtx
+		)
+
+	async function issueGrant(): Promise<{ clientId: string; refreshToken: string }> {
+		const authRequest = await helpers.parseAuthRequest(
+			new Request(new URL(await authorizeUrl(), ORIGIN))
+		)
+		const { redirectTo } = await helpers.completeAuthorization({
+			request: authRequest,
+			userId: 'user-1',
+			metadata: {},
+			scope: authRequest.scope,
+			props: {
+				type: 'user_token',
+				accessToken: 'initial-cf-access',
+				refreshToken: 'initial-cf-refresh',
+				user: { id: 'user-1', email: 'user@example.com' },
+				accounts: [{ id: 'acct-1', name: 'Account One' }],
+			},
+		})
+		const issued = await token({
+			grant_type: 'authorization_code',
+			code: new URL(redirectTo).searchParams.get('code') ?? '',
+			redirect_uri: CLIENT_REDIRECT,
+			code_verifier: 'client-verifier-'.repeat(4),
+			client_id: authRequest.clientId,
+			resource: RESOURCE,
+		})
+		expect(issued.status).toBe(200)
+		const { refresh_token: refreshToken } = await issued.json<{ refresh_token: string }>()
+		return { clientId: authRequest.clientId, refreshToken }
+	}
+
+	it('returns 503 temporarily_unavailable with Retry-After on upstream 500 and keeps the refresh token usable', async () => {
+		const { clientId, refreshToken } = await issueGrant()
+		let upstreamAttempts = 0
+		server.use(
+			http.post('https://dash.cloudflare.com/oauth2/token', () => {
+				upstreamAttempts++
+				if (upstreamAttempts === 1) {
+					return HttpResponse.json(
+						{
+							error: 'server_error',
+							error_description:
+								'An internal server error occurred while handling this OAuth request',
+						},
+						{ status: 500 }
+					)
+				}
+				return HttpResponse.json({
+					access_token: 'rotated-cf-access',
+					refresh_token: 'rotated-cf-refresh',
+					expires_in: 3600,
+					scope: 'account:read user:read',
+					token_type: 'bearer',
+				})
+			})
+		)
+
+		const failed = await token({
+			grant_type: 'refresh_token',
+			refresh_token: refreshToken,
+			client_id: clientId,
+			resource: RESOURCE,
+		})
+		expect(failed.status).toBe(503)
+		expect(failed.headers.get('retry-after')).toBe('30')
+		await expect(failed.json()).resolves.toMatchObject({
+			error: 'temporarily_unavailable',
+			error_description: 'Upstream token service unavailable',
+		})
+
+		const recovered = await token({
+			grant_type: 'refresh_token',
+			refresh_token: refreshToken,
+			client_id: clientId,
+			resource: RESOURCE,
+		})
+		expect(recovered.status).toBe(200)
+		expect(upstreamAttempts).toBe(2)
+	})
+
+	it('sheds concurrent refreshes for the same grant so only one reaches upstream', async () => {
+		const { clientId, refreshToken } = await issueGrant()
+		let upstreamCalls = 0
+		let releaseUpstream!: () => void
+		const upstreamGate = new Promise<void>((resolve) => {
+			releaseUpstream = resolve
+		})
+		server.use(
+			http.post('https://dash.cloudflare.com/oauth2/token', async () => {
+				upstreamCalls++
+				await upstreamGate
+				return HttpResponse.json({
+					access_token: 'rotated-cf-access',
+					refresh_token: 'rotated-cf-refresh',
+					expires_in: 3600,
+					scope: 'account:read user:read',
+					token_type: 'bearer',
+				})
+			})
+		)
+
+		const firstPromise = token({
+			grant_type: 'refresh_token',
+			refresh_token: refreshToken,
+			client_id: clientId,
+			resource: RESOURCE,
+		})
+		const secondPromise = token({
+			grant_type: 'refresh_token',
+			refresh_token: refreshToken,
+			client_id: clientId,
+			resource: RESOURCE,
+		})
+
+		const second = await secondPromise
+		expect(second.status).toBe(429)
+		expect(Number(second.headers.get('retry-after'))).toBeGreaterThanOrEqual(1)
+		await expect(second.json()).resolves.toMatchObject({
+			error: 'temporarily_unavailable',
+		})
+
+		releaseUpstream()
+		const first = await firstPromise
+		expect(first.status).toBe(200)
+		expect(upstreamCalls).toBe(1)
+	})
+
+	it('revokes the grant on genuine upstream invalid_grant', async () => {
+		const { clientId, refreshToken } = await issueGrant()
+		let upstreamCalls = 0
+		server.use(
+			http.post('https://dash.cloudflare.com/oauth2/token', () => {
+				upstreamCalls++
+				return HttpResponse.json(
+					{ error: 'invalid_grant', error_description: 'Refresh token revoked' },
+					{ status: 400 }
+				)
+			})
+		)
+
+		const first = await token({
+			grant_type: 'refresh_token',
+			refresh_token: refreshToken,
+			client_id: clientId,
+			resource: RESOURCE,
+		})
+		expect(first.status).toBe(400)
+		await expect(first.json()).resolves.toMatchObject({ error: 'invalid_grant' })
+
+		const second = await token({
+			grant_type: 'refresh_token',
+			refresh_token: refreshToken,
+			client_id: clientId,
+			resource: RESOURCE,
+		})
+		expect(second.status).toBe(400)
+		await expect(second.json()).resolves.toMatchObject({
+			error: 'invalid_grant',
+			error_description: 'Grant not found',
+		})
+		expect(upstreamCalls).toBe(1)
+	})
+
+	it('returns 502 server_error on upstream 401 without revoking the grant', async () => {
+		const { clientId, refreshToken } = await issueGrant()
+		let upstreamCalls = 0
+		server.use(
+			http.post('https://dash.cloudflare.com/oauth2/token', () => {
+				upstreamCalls++
+				if (upstreamCalls === 1) {
+					return HttpResponse.json(
+						{ error: 'invalid_client', error_description: 'Bad upstream secret' },
+						{ status: 401 }
+					)
+				}
+				return HttpResponse.json({
+					access_token: 'rotated-cf-access',
+					refresh_token: 'rotated-cf-refresh',
+					expires_in: 3600,
+					scope: 'account:read user:read',
+					token_type: 'bearer',
+				})
+			})
+		)
+
+		const failed = await token({
+			grant_type: 'refresh_token',
+			refresh_token: refreshToken,
+			client_id: clientId,
+			resource: RESOURCE,
+		})
+		expect(failed.status).toBe(502)
+		await expect(failed.json()).resolves.toMatchObject({ error: 'server_error' })
+
+		const recovered = await token({
+			grant_type: 'refresh_token',
+			refresh_token: refreshToken,
+			client_id: clientId,
+			resource: RESOURCE,
+		})
+		expect(recovered.status).toBe(200)
+		expect(upstreamCalls).toBe(2)
+	})
+})
