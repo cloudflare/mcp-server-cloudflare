@@ -42,6 +42,7 @@ export class McpError extends Error {
 	// error message for internal use
 	public internalMessage?: string
 	public cause?: Error
+	public upstreamError?: string
 	constructor(
 		message: string,
 		code: ContentfulStatusCode,
@@ -50,6 +51,7 @@ export class McpError extends Error {
 			internalMessage?: string
 			cause?: Error
 			headers?: Record<string, string>
+			upstreamError?: string
 		} = { reportToSentry: false }
 	) {
 		super(message)
@@ -59,5 +61,6 @@ export class McpError extends Error {
 		this.headers = opts.headers ?? {}
 		this.internalMessage = opts.internalMessage
 		this.cause = opts.cause
+		this.upstreamError = opts.upstreamError
 	}
 }

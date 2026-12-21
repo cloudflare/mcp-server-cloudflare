@@ -12,31 +12,52 @@ const SAFE_TOKEN_ERROR_MESSAGES: Record<string, string> = {
 	unsupported_grant_type: 'Unsupported grant type',
 	invalid_scope: 'Requested scope is invalid',
 	access_denied: 'Access denied',
+	temporarily_unavailable: 'Upstream token service unavailable',
 }
 
-/**
- * Throw an McpError for an upstream token endpoint failure.
- * 4xx: preserves status with a safe message mapped from the OAuth error code.
- * 5xx: maps to 502 Bad Gateway.
- */
-function throwUpstreamTokenError(status: number, body: string, context: string): never {
-	let upstreamError: { error?: string } = {}
+function parseUpstreamError(body: string): string | undefined {
 	try {
-		upstreamError = JSON.parse(body)
+		const parsed: unknown = JSON.parse(body)
+		if (
+			parsed &&
+			typeof parsed === 'object' &&
+			'error' in parsed &&
+			typeof parsed.error === 'string' &&
+			parsed.error.length > 0
+		) {
+			return parsed.error
+		}
 	} catch {
-		// upstream may return non-JSON error bodies
+		const formError = new URLSearchParams(body).get('error')
+		if (formError) return formError
 	}
+	return undefined
+}
 
-	// Truncate body to avoid capturing excessive data in logs/Sentry
+function retryAfterHeader(headers?: Headers): Record<string, string> {
+	const retryAfter = headers?.get('Retry-After')
+	return retryAfter ? { 'Retry-After': retryAfter } : {}
+}
+
+function throwUpstreamTokenError(
+	status: number,
+	body: string,
+	context: string,
+	headers?: Headers
+): never {
+	const upstreamError = parseUpstreamError(body)
 	const truncatedBody = body.length > 500 ? body.slice(0, 500) + '...' : body
+	const responseHeaders = retryAfterHeader(headers)
 
 	if (status >= 400 && status < 500) {
 		throw new McpError(
-			SAFE_TOKEN_ERROR_MESSAGES[upstreamError.error || ''] || context,
+			SAFE_TOKEN_ERROR_MESSAGES[upstreamError || ''] || context,
 			safeStatusCode(status),
 			{
 				reportToSentry: false,
 				internalMessage: `Upstream ${status}: ${truncatedBody}`,
+				headers: responseHeaders,
+				upstreamError,
 			}
 		)
 	}
@@ -44,7 +65,32 @@ function throwUpstreamTokenError(status: number, body: string, context: string):
 	throw new McpError('Upstream token service unavailable', 502, {
 		reportToSentry: true,
 		internalMessage: `Upstream ${status}: ${truncatedBody}`,
+		headers: responseHeaders,
+		upstreamError,
 	})
+}
+
+async function fetchUpstreamTokenEndpoint(
+	clientId: string,
+	clientSecret: string,
+	body: string
+): Promise<Response> {
+	try {
+		return await cloudflareFetch('https://dash.cloudflare.com/oauth2/token', {
+			method: 'POST',
+			headers: {
+				Authorization: `Basic ${btoa(`${clientId}:${clientSecret}`)}`,
+				'Content-Type': 'application/x-www-form-urlencoded',
+			},
+			body,
+		})
+	} catch (error) {
+		throw new McpError('Upstream token service unavailable', 502, {
+			reportToSentry: true,
+			internalMessage: `Upstream network error: ${error instanceof Error ? error.message : String(error)}`,
+			cause: error instanceof Error ? error : undefined,
+		})
+	}
 }
 
 // Constants
@@ -180,17 +226,10 @@ export async function getAuthToken({
 		code,
 		code_verifier,
 	}).toString()
-	const resp = await cloudflareFetch('https://dash.cloudflare.com/oauth2/token', {
-		method: 'POST',
-		headers: {
-			Authorization: `Basic ${btoa(`${client_id}:${client_secret}`)}`,
-			'Content-Type': 'application/x-www-form-urlencoded',
-		},
-		body: params,
-	})
+	const resp = await fetchUpstreamTokenEndpoint(client_id, client_secret, params)
 
 	if (!resp.ok) {
-		throwUpstreamTokenError(resp.status, await resp.text(), 'Token exchange failed')
+		throwUpstreamTokenError(resp.status, await resp.text(), 'Token exchange failed', resp.headers)
 	}
 
 	return AuthorizationToken.parse(await resp.json())
@@ -211,16 +250,9 @@ export async function refreshAuthToken({
 		refresh_token,
 	})
 
-	const resp = await cloudflareFetch('https://dash.cloudflare.com/oauth2/token', {
-		method: 'POST',
-		body: params.toString(),
-		headers: {
-			Authorization: `Basic ${btoa(`${client_id}:${client_secret}`)}`,
-			'Content-Type': 'application/x-www-form-urlencoded',
-		},
-	})
+	const resp = await fetchUpstreamTokenEndpoint(client_id, client_secret, params.toString())
 	if (!resp.ok) {
-		throwUpstreamTokenError(resp.status, await resp.text(), 'Token refresh failed')
+		throwUpstreamTokenError(resp.status, await resp.text(), 'Token refresh failed', resp.headers)
 	}
 
 	return AuthorizationToken.parse(await resp.json())

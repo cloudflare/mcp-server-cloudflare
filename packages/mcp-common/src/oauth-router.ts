@@ -109,7 +109,8 @@ export function createCloudflareOAuthRouter<Env extends CloudflareOAuthEnv>({
 					handleTokenExchangeCallback(
 						options,
 						options.env.CLOUDFLARE_CLIENT_ID,
-						options.env.CLOUDFLARE_CLIENT_SECRET
+						options.env.CLOUDFLARE_CLIENT_SECRET,
+						options.env.OAUTH_KV
 					),
 			}).fetch(request, env, ctx)
 		},
