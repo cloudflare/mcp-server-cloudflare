@@ -15,7 +15,7 @@ const SAFE_TOKEN_ERROR_MESSAGES: Record<string, string> = {
 	temporarily_unavailable: 'Upstream token service unavailable',
 }
 
-function parseUpstreamOAuthErrorCode(body: string): string | undefined {
+function parseUpstreamError(body: string): string | undefined {
 	try {
 		const parsed: unknown = JSON.parse(body)
 		if (
@@ -45,19 +45,19 @@ function throwUpstreamTokenError(
 	context: string,
 	headers?: Headers
 ): never {
-	const oauthErrorCode = parseUpstreamOAuthErrorCode(body)
+	const upstreamError = parseUpstreamError(body)
 	const truncatedBody = body.length > 500 ? body.slice(0, 500) + '...' : body
 	const responseHeaders = retryAfterHeader(headers)
 
 	if (status >= 400 && status < 500) {
 		throw new McpError(
-			SAFE_TOKEN_ERROR_MESSAGES[oauthErrorCode || ''] || context,
+			SAFE_TOKEN_ERROR_MESSAGES[upstreamError || ''] || context,
 			safeStatusCode(status),
 			{
 				reportToSentry: false,
 				internalMessage: `Upstream ${status}: ${truncatedBody}`,
 				headers: responseHeaders,
-				oauthErrorCode,
+				upstreamError,
 			}
 		)
 	}
@@ -66,7 +66,7 @@ function throwUpstreamTokenError(
 		reportToSentry: true,
 		internalMessage: `Upstream ${status}: ${truncatedBody}`,
 		headers: responseHeaders,
-		oauthErrorCode,
+		upstreamError,
 	})
 }
 

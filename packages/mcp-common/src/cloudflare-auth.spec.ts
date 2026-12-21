@@ -333,12 +333,12 @@ describe('refreshAuthToken', () => {
 			expect(e).toBeInstanceOf(McpError)
 			const err = e as McpError
 			expect(err.message).toBe('Authorization grant is invalid, expired, or revoked')
-			expect(err.oauthErrorCode).toBe('invalid_grant')
+			expect(err.upstreamError).toBe('invalid_grant')
 			expect(err.internalMessage).toContain('Internal: token xyz expired')
 		}
 	})
 
-	it('preserves Retry-After header and oauthErrorCode on 429 and 5xx', async () => {
+	it('preserves Retry-After header and upstreamError on 429 and 5xx', async () => {
 		server.use(
 			http.post(TOKEN_ENDPOINT, () =>
 				HttpResponse.text(JSON.stringify({ error: 'temporarily_unavailable' }), {
@@ -355,7 +355,7 @@ describe('refreshAuthToken', () => {
 			expect(e).toBeInstanceOf(McpError)
 			const err = e as McpError
 			expect(err.code).toBe(502)
-			expect(err.oauthErrorCode).toBe('temporarily_unavailable')
+			expect(err.upstreamError).toBe('temporarily_unavailable')
 			expect(err.headers['Retry-After']).toBe('45')
 		}
 	})

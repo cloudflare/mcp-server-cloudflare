@@ -376,7 +376,7 @@ async function getTokenAndUserDetails(
 }
 
 function mapRefreshMcpErrorToProviderError(e: McpError): ProviderOAuthError {
-	if (e.oauthErrorCode === 'temporarily_unavailable' || e.code >= 500) {
+	if (e.upstreamError === 'temporarily_unavailable' || e.code >= 500) {
 		return new ProviderOAuthError('temporarily_unavailable', {
 			description: e.message,
 			statusCode: 503,
@@ -390,7 +390,7 @@ function mapRefreshMcpErrorToProviderError(e: McpError): ProviderOAuthError {
 			headers: { 'Retry-After': e.headers['Retry-After'] ?? '30' },
 		})
 	}
-	if (e.oauthErrorCode === 'invalid_grant' || (e.oauthErrorCode === undefined && e.code === 400)) {
+	if (e.upstreamError === 'invalid_grant' || (e.upstreamError === undefined && e.code === 400)) {
 		return new ProviderOAuthError('invalid_grant', {
 			description: e.message,
 			statusCode: 400,

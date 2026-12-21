@@ -220,7 +220,7 @@ describe('handleTokenExchangeCallback', () => {
 				new McpError('Client authentication failed', 401, {
 					reportToSentry: false,
 					internalMessage: 'Upstream 401',
-					oauthErrorCode: 'invalid_client',
+					upstreamError: 'invalid_client',
 				})
 			)
 
@@ -248,7 +248,7 @@ describe('handleTokenExchangeCallback', () => {
 				new McpError('Upstream token service unavailable', 400, {
 					reportToSentry: false,
 					internalMessage: 'Upstream 400: {"error":"temporarily_unavailable"}',
-					oauthErrorCode: 'temporarily_unavailable',
+					upstreamError: 'temporarily_unavailable',
 				})
 			)
 
@@ -277,7 +277,7 @@ describe('handleTokenExchangeCallback', () => {
 				new McpError('Invalid token request', 400, {
 					reportToSentry: false,
 					internalMessage: 'Upstream 400: {"error":"invalid_request"}',
-					oauthErrorCode: 'invalid_request',
+					upstreamError: 'invalid_request',
 				})
 			)
 
